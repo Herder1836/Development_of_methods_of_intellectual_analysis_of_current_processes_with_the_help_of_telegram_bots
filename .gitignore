@@ -1,0 +1,7 @@
+.env
+rates.db
+charts/
+__pycache__/
+*.pyc
+.venv/
+.idea/
