@@ -50,13 +50,15 @@ def _utc_iso(timestamp_ms: float) -> str:
 
 def fetch_crypto_prices(tickers: list) -> dict:
     """
-    Отримує поточні ціни декількох криптовалют ОДНИМ запитом до CoinGecko
+    Отримує поточні дані декількох криптовалют ОДНИМ запитом до CoinGecko
     (економніше для rate limit, ніж окремий запит на кожен тікер).
     tickers: наприклад ['bitcoin', 'ethereum'].
-    Повертає словник {ticker: price_in_usd}.
+    Повертає {ticker: {"price", "market_cap", "volume"}} (ціна в USD;
+    market_cap і volume можуть бути None, якщо CoinGecko їх не віддав).
     """
     url = "https://api.coingecko.com/api/v3/simple/price"
-    params = {"ids": ",".join(tickers), "vs_currencies": "usd"}
+    params = {"ids": ",".join(tickers), "vs_currencies": "usd",
+              "include_market_cap": "true", "include_24hr_vol": "true"}
     response = _get(url, params=params, timeout=10)
 
     try:
@@ -69,8 +71,11 @@ def fetch_crypto_prices(tickers: list) -> dict:
 
     result = {}
     for ticker in tickers:
-        if ticker in data:
-            result[ticker] = data[ticker]["usd"]
+        if ticker in data and "usd" in data[ticker]:
+            item = data[ticker]
+            result[ticker] = {"price": item["usd"],
+                              "market_cap": item.get("usd_market_cap"),
+                              "volume": item.get("usd_24h_vol")}
         else:
             print(f"[ПОМИЛКА] {ticker}: відсутній у відповіді CoinGecko")
     return result
@@ -78,13 +83,18 @@ def fetch_crypto_prices(tickers: list) -> dict:
 
 def fetch_crypto_history(ticker: str = "bitcoin", days: int = HISTORY_DAYS) -> list:
     """
-    Завантажує історію цін криптовалюти за останні `days` днів
-    одним запитом (endpoint market_chart).
-    Повертає список кортежів (timestamp_iso_utc, price).
+    Завантажує історію криптовалюти за останні `days` днів одним запитом
+    (endpoint market_chart): ціна, ринкова капіталізація, обсяг торгів.
+    Повертає список (timestamp_iso_utc, price, market_cap, volume).
+
+    CoinGecko віддає щогодинні точки до 90 днів і щодобові (о 00:00 UTC) --
+    для більших періодів. Щодобова точка о 00:00 -- це значення НА КІНЕЦЬ
+    попередньої доби, тому її мітка зсувається на секунду назад, і денний ряд
+    ("останнє значення доби") лишається узгодженим з щогодинними даними.
     """
     url = f"https://api.coingecko.com/api/v3/coins/{ticker}/market_chart"
     params = {"vs_currency": "usd", "days": days}
-    response = _get(url, params=params, timeout=15)
+    response = _get(url, params=params, timeout=20)
 
     try:
         data = response.json()
@@ -95,7 +105,15 @@ def fetch_crypto_history(ticker: str = "bitcoin", days: int = HISTORY_DAYS) -> l
             f"CoinGecko: несподівана відповідь при завантаженні історії: {str(data)[:200]}"
         )
 
-    return [(_utc_iso(timestamp_ms), price) for timestamp_ms, price in data["prices"]]
+    caps = {int(ts): v for ts, v in data.get("market_caps", [])}
+    vols = {int(ts): v for ts, v in data.get("total_volumes", [])}
+    daily_mode = days > 90
+    result = []
+    for timestamp_ms, price in data["prices"]:
+        ts = int(timestamp_ms)
+        shifted = ts - 1000 if daily_mode and ts % 86_400_000 == 0 else ts
+        result.append((_utc_iso(shifted), price, caps.get(ts), vols.get(ts)))
+    return result
 
 
 # ---------------------------------------------------------------------
