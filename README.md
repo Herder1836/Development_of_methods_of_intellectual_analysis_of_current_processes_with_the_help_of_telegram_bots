@@ -22,7 +22,7 @@
 pip install -r requirements.txt
 ```
 
-## Запуск лише дослідження (для Розділу 4)
+## Запуск лише дослідження
 ```
 python main.py
 ```
