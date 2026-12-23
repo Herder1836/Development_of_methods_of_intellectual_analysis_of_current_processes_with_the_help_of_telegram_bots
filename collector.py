@@ -5,7 +5,9 @@
   - backfill_history()  -- одноразове наповнення БД історією за N днів.
 """
 
-from config import CRYPTO_ASSETS, CURRENCY_ASSETS, HISTORY_DAYS
+import time
+
+from config import CRYPTO_ASSETS, CURRENCY_ASSETS, HISTORY_DAYS, HTTP_PAUSE_SEC
 from data_sources import (
     fetch_crypto_history,
     fetch_crypto_prices,
@@ -22,8 +24,10 @@ def collect_data_once():
         prices = fetch_crypto_prices(list(CRYPTO_ASSETS.keys()))
         for api_id, short_ticker in CRYPTO_ASSETS.items():
             if api_id in prices:
-                save_rate("crypto", short_ticker, prices[api_id])
-                print(f"[OK] {short_ticker}: {prices[api_id]}")
+                item = prices[api_id]
+                save_rate("crypto", short_ticker, item["price"],
+                          item["market_cap"], item["volume"])
+                print(f"[OK] {short_ticker}: {item['price']}")
     except Exception as e:
         print(f"[ПОМИЛКА] crypto: {e}")
 
@@ -48,6 +52,7 @@ def backfill_history(days: int = HISTORY_DAYS):
 
     for api_id, short_ticker in CRYPTO_ASSETS.items():
         try:
+            time.sleep(HTTP_PAUSE_SEC)   # безкоштовний CoinGecko обмежує частоту запитів
             history = fetch_crypto_history(api_id, days)
             save_many("crypto", short_ticker, history)
             print(f"[OK] {short_ticker}: завантажено {len(history)} точок історії")

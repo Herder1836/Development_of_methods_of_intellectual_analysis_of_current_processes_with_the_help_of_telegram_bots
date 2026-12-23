@@ -12,13 +12,29 @@
        бути точнішим за нього, інакше від нього немає користі;
   5.   Метод Хольта (експоненційне згладжування з трендом);
   6.   Структурна ідентифікація з ФНЧ -- алгоритми 6.1-6.2 з навчального
-       посібника Одегова М.А., Бабіча Ю.О. (розд. 6.8).
+       посібника Одегова М.А., Бабіча Ю.О. (розд. 6.8);
+  7.   ETS із загасаючим трендом (statsmodels) -- класичний сильний еталон;
+  8.   ARIMA(1,1,1) (statsmodels);
+  9-10. Ансамблі: медіана всіх методів і середнє «стійких» методів.
+       Склад ансамблів задано наперед, а не підібрано за результатами --
+       інакше ансамбль підганяється під ті самі дані, на яких його перевіряють.
 """
+
+import hashlib
+import threading
+import warnings
+from collections import OrderedDict
 
 import numpy as np
 
 from config import SMA_FORECAST_WINDOW, STRUCT_MAX_DEGREE, STRUCT_TRAIN_PART
 from indicators import calc_sma
+
+try:
+    from statsmodels.tsa.arima.model import ARIMA
+    from statsmodels.tsa.holtwinters import ExponentialSmoothing
+except ImportError:          # statsmodels не встановлено -- методи 7-8 і ансамблі просто не підключаються
+    ARIMA = ExponentialSmoothing = None
 
 
 # ---------------------------------------------------------------------
@@ -137,7 +153,7 @@ def structure_ident(tau: np.ndarray, y_real: np.ndarray, y_filtered: np.ndarray,
 
 
 def fit_structural_lpf(prices: np.ndarray, max_degree: int = STRUCT_MAX_DEGREE,
-                       part: float = STRUCT_TRAIN_PART) -> dict:
+                       part: float = STRUCT_TRAIN_PART, k_cuts=None) -> dict:
     """
     Алгоритм 6.2: перебір частот зрізу ФНЧ. Для кожної частоти виконується
     алгоритм 6.1, обирається пара (частота зрізу, ступінь полінома) з
@@ -147,12 +163,17 @@ def fit_structural_lpf(prices: np.ndarray, max_degree: int = STRUCT_MAX_DEGREE,
     Частота зрізу задається номером гармоніки k_cut (скільки перших
     гармонік ДПФ зберігається): на коротких рядах це зручніше за «цикли на
     рік», бо не залежить від довжини ряду.
+
+    k_cuts: набір частот зрізу для перебору (за замовчуванням усі можливі);
+    якщо передати одне значення, частота зрізу фіксується -- так вивчається
+    чутливість прогнозу до частоти зрізу ФНЧ.
     """
     y = np.asarray(prices, dtype=float)
     n = len(y)
     tau = np.arange(n) / (n - 1)
     best = None
-    for k_cut in range(2, n // 2 + 2):
+    candidates = range(2, n // 2 + 2) if k_cuts is None else k_cuts
+    for k_cut in candidates:
         filtered = lpf_trend(y, k_cut)
         degree, error = structure_ident(tau, y, filtered, max_degree, part)
         if best is None or error < best["control_error"]:
@@ -170,14 +191,141 @@ def method_structural_lpf(prices: np.ndarray, steps_ahead: int) -> np.ndarray:
     return np.polyval(model["coeffs"], future_tau)
 
 
-# Реєстр методів: назва (для таблиць і графіків) -> функція
-METHODS = {
+def structural_forecast_fixed_cutoff(prices: np.ndarray, steps_ahead: int, k_cut: int) -> np.ndarray:
+    """Прогноз методом 6 із ЗАФІКСОВАНОЮ частотою зрізу (для аналізу чутливості)."""
+    model = fit_structural_lpf(prices, k_cuts=[k_cut])
+    n = model["n"]
+    return np.polyval(model["coeffs"], np.arange(n, n + steps_ahead) / (n - 1))
+
+
+# ---------------------------------------------------------------------
+# Класичні моделі (statsmodels)
+# ---------------------------------------------------------------------
+
+def method_ets_damped(prices: np.ndarray, steps_ahead: int) -> np.ndarray:
+    """
+    Метод 7: експоненційне згладжування з адитивним загасаючим трендом (ETS)
+    за логарифмами цін; параметри підбираються методом максимальної
+    правдоподібності. Тренд поступово «згасає», тому довгий прогноз не
+    летить у нескінченність, як у лінійної регресії. Якщо підгонка не вдалася,
+    повертається наївний прогноз.
+    """
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            fit = ExponentialSmoothing(np.log(prices), trend="add", damped_trend=True,
+                                       initialization_method="heuristic").fit()
+            return np.exp(fit.forecast(steps_ahead))
+    except Exception:  # noqa: BLE001 -- збій оптимізатора не має валити розрахунок
+        return method_naive(prices, steps_ahead)
+
+
+def method_arima(prices: np.ndarray, steps_ahead: int) -> np.ndarray:
+    """
+    Метод 8: ARIMA(1,1,1) без дрейфу за логарифмами цін. Одне диференціювання
+    робить ряд стаціонарним, AR і MA компоненти ловлять короткострокову
+    інерцію приростів. Якщо підгонка не вдалася -- наївний прогноз.
+    """
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            fit = ARIMA(np.log(prices), order=(1, 1, 1), trend="n").fit()
+            return np.exp(fit.forecast(steps_ahead))
+    except Exception:  # noqa: BLE001
+        return method_naive(prices, steps_ahead)
+
+
+# ---------------------------------------------------------------------
+# Реєстри методів і ансамблі
+# ---------------------------------------------------------------------
+
+# Окремі методи: назва (для таблиць і графіків) -> функція
+BASE_METHODS = {
     "Поліноміальна апроксимація": method_polynomial,
     "Ковзне середнє (SMA-5)": method_moving_average,
     "Лінійна регресія": method_linear_regression,
     "Наївний (останнє значення)": method_naive,
     "Метод Хольта": method_holt,
     "Структурна ідентифікація з ФНЧ": method_structural_lpf,
+}
+if ExponentialSmoothing is not None:
+    BASE_METHODS["ETS (загасаючий тренд)"] = method_ets_damped
+    BASE_METHODS["ARIMA(1,1,1)"] = method_arima
+
+# «Стійкі» методи -- ті, що не екстраполюють тренд агресивно (склад задано наперед)
+STABLE_MEMBERS = ("Наївний (останнє значення)", "Метод Хольта", "ETS (загасаючий тренд)", "ARIMA(1,1,1)")
+
+ENSEMBLES = {
+    "Ансамбль (медіана всіх)": lambda base: np.median(np.array(list(base.values())), axis=0),
+    "Ансамбль (стійкі методи)": lambda base: np.mean(
+        np.array([base[n] for n in STABLE_MEMBERS if n in base]), axis=0),
+}
+
+
+def forecast_all(prices: np.ndarray, steps_ahead: int) -> dict:
+    """
+    Прогнози ВСІХ методів (разом з ансамблями) за одним викликом: кожен
+    окремий метод обчислюється один раз, ансамблі збираються з його результатів.
+    Саме цю функцію використовують оцінка, валідація й журнал -- вони не
+    повинні перераховувати ті самі моделі для кожного ансамблю.
+    """
+    base = {name: np.asarray(func(prices, steps_ahead), dtype=float)
+            for name, func in BASE_METHODS.items()}
+    combined = {name: np.asarray(combine(base), dtype=float) for name, combine in ENSEMBLES.items()}
+    return {**base, **combined}
+
+
+def _ensemble_method(name: str):
+    def method(prices: np.ndarray, steps_ahead: int) -> np.ndarray:
+        return forecast_all(prices, steps_ahead)[name]
+    method.__name__ = f"ensemble_{len(name)}"
+    return method
+
+
+_CACHE_LIMIT = 8000
+_forecast_cache = OrderedDict()
+_cache_lock = threading.Lock()
+
+
+def forecast_cached(window: np.ndarray, steps_ahead: int = 7) -> dict:
+    """
+    forecast_all із кешем: прогноз повністю визначається вікном історії, тож для
+    однакового вікна (за вмістом) його не потрібно рахувати вдруге. Оцінка,
+    валідація й журнал беруть ті самі вікна, а нові дні додають лише кілька
+    нових вікон -- це робить перерахунок майже миттєвим. Повертає словник
+    {метод: масив}; не змінюйте повернуті масиви.
+    """
+    window = np.ascontiguousarray(window, dtype=float)
+    key = (hashlib.blake2b(window.tobytes(), digest_size=16).digest(), steps_ahead)
+    with _cache_lock:
+        hit = _forecast_cache.get(key)
+        if hit is not None:
+            _forecast_cache.move_to_end(key)
+            return hit
+    result = forecast_all(window, steps_ahead)
+    with _cache_lock:
+        _forecast_cache[key] = result
+        while len(_forecast_cache) > _CACHE_LIMIT:
+            _forecast_cache.popitem(last=False)
+    return result
+
+
+# Реєстр усіх методів (окремі + ансамблі): назва -> функція (prices, steps) -> прогноз
+METHODS = {**BASE_METHODS, **{name: _ensemble_method(name) for name in ENSEMBLES}}
+
+
+# Короткі назви для вузьких таблиць (бот, консоль)
+SHORT_NAMES = {
+    "Поліноміальна апроксимація": "Поліном",
+    "Ковзне середнє (SMA-5)": "SMA-5",
+    "Лінійна регресія": "Лін. регресія",
+    "Наївний (останнє значення)": "Наївний",
+    "Метод Хольта": "Хольт",
+    "Структурна ідентифікація з ФНЧ": "ФНЧ-структ.",
+    "ETS (загасаючий тренд)": "ETS",
+    "ARIMA(1,1,1)": "ARIMA",
+    "Ансамбль (медіана всіх)": "Анс. медіана",
+    "Ансамбль (стійкі методи)": "Анс. стійкі",
 }
 
 # Назва методу-еталона для порівняння
