@@ -2,20 +2,25 @@
 Оцінка якості методів прогнозу -- ядро методики.
 
 Перевірка методом ковзного вікна (walk-forward): для кожного з останніх
-N днів метод бачить лише попередню історію, прогнозує наступний день, і цей
-прогноз порівнюється з фактом. Так оцінка спирається на 14 прогнозів,
-а не на один короткий відрізок, тому результат стійкіший.
+N днів метод бачить лише попередню історію (останні `depth` днів), прогнозує
+наступний день, і цей прогноз порівнюється з фактом. Так оцінка спирається
+на N прогнозів, а не на один короткий відрізок, тому результат стійкіший.
 
 Метрики: MAE, RMSE, MAPE (у %, порівнянна між активами різного масштабу),
 точність напрямку руху курсу та відношення MAPE методу до MAPE наївного
 прогнозу «завтра як сьогодні» (vs_naive < 1 -- метод кращий за еталон).
+
+Окремо досліджується (висновки 5-6 розд. 6 посібника):
+  - залежність точності від ГЛИБИНИ попередньої історії;
+  - залежність методу структурної ідентифікації від ЧАСТОТИ ЗРІЗУ ФНЧ.
 """
 
 import numpy as np
 
-from config import MIN_TRAIN_DAYS, N_ORIGINS
+from config import DEPTHS, FORECAST_DAYS, MIN_TRAIN_DAYS, N_ORIGINS, RESEARCH_ORIGINS, TRAIN_DEPTH
 from database import get_daily_series
-from forecasting import BASELINE_METHOD, METHODS
+from forecasting import (BASELINE_METHOD, METHODS, forecast_cached,
+                         structural_forecast_fixed_cutoff)
 
 
 def mae(y_true: np.ndarray, y_pred: np.ndarray) -> float:
@@ -53,16 +58,41 @@ def _round_or_none(value, digits: int):
     return None if value is None else round(value, digits)
 
 
-def evaluate_methods_on_ticker(ticker: str, n_origins: int = N_ORIGINS) -> list:
+def _window(prices: np.ndarray, end: int, depth) -> np.ndarray:
+    """Останні `depth` значень до моменту `end` (не включно)."""
+    return prices[max(0, end - depth):end] if depth else prices[:end]
+
+
+def _load(ticker: str) -> np.ndarray:
+    return np.array(get_daily_series(ticker)[1], dtype=float)
+
+
+def _origins(prices: np.ndarray, n_origins: int) -> int:
+    """Скільки точок прогнозу реально можна взяти (мінімум MIN_TRAIN_DAYS історії)."""
+    return min(n_origins, len(prices) - MIN_TRAIN_DAYS)
+
+
+def _one_step_predictions(prices: np.ndarray, first: int, depth: int) -> dict:
     """
-    Walk-forward оцінка всіх методів з METHODS для одного активу.
+    Прогнози на крок уперед усіх методів у точках first..len-1: {метод: масив}.
+    Береться перший крок із кешованого прогнозу на FORECAST_DAYS кроків, тож ті
+    самі обчислення використовують і оцінка, і валідація.
+    """
+    per_origin = [forecast_cached(_window(prices, i, depth), FORECAST_DAYS)
+                  for i in range(first, len(prices))]
+    return {name: np.array([f[name][0] for f in per_origin]) for name in METHODS}
+
+
+def evaluate_methods_on_ticker(ticker: str, n_origins: int = N_ORIGINS,
+                               depth: int = TRAIN_DEPTH) -> list:
+    """
+    Walk-forward оцінка всіх методів з METHODS для одного активу; метод у
+    кожній точці бачить лише останні `depth` днів історії.
     Повертає список словників (по одному на метод); порожній список --
     якщо даних замало.
     """
-    _, prices_list = get_daily_series(ticker)
-    prices = np.array(prices_list, dtype=float)
-
-    n_origins = min(n_origins, len(prices) - MIN_TRAIN_DAYS)
+    prices = _load(ticker)
+    n_origins = _origins(prices, n_origins)
     if n_origins < 3:
         print(f"Недостатньо даних для {ticker}: потрібно щонайменше "
               f"{MIN_TRAIN_DAYS + 3} днів, є {len(prices)}")
@@ -71,10 +101,11 @@ def evaluate_methods_on_ticker(ticker: str, n_origins: int = N_ORIGINS) -> list:
     first = len(prices) - n_origins
     actual = prices[first:]
     last_known = prices[first - 1:-1]
+    predictions = _one_step_predictions(prices, first, depth)
 
     results = []
-    for method_name, method_func in METHODS.items():
-        predicted = np.array([method_func(prices[:i], 1)[0] for i in range(first, len(prices))])
+    for method_name in METHODS:
+        predicted = predictions[method_name]
         results.append({
             "ticker": ticker,
             "method": method_name,
@@ -90,6 +121,73 @@ def evaluate_methods_on_ticker(ticker: str, n_origins: int = N_ORIGINS) -> list:
     for r in results:
         r["vs_naive"] = round(r["MAPE_%"] / baseline, 3) if baseline else None
     return results
+
+
+def one_step_errors(ticker: str, method_name: str, n_origins: int = N_ORIGINS,
+                    depth: int = TRAIN_DEPTH) -> np.ndarray:
+    """
+    Відносні похибки (прогноз - факт) / факт методу на крок уперед у тих самих
+    точках walk-forward перевірки. За ними будується інтервал прогнозу.
+    """
+    prices = _load(ticker)
+    n_origins = _origins(prices, n_origins)
+    if n_origins < 3:
+        return np.array([])
+    first = len(prices) - n_origins
+    predicted = _one_step_predictions(prices, first, depth)[method_name]
+    actual = prices[first:]
+    return (predicted - actual) / actual
+
+
+def evaluate_depth_sensitivity(ticker: str, depths=DEPTHS, n_origins: int = RESEARCH_ORIGINS) -> dict:
+    """
+    Залежність MAPE кожного методу від глибини історії. Точки прогнозу в
+    усіх варіантах ті самі, тому глибини порівнюються чесно; беруться лише
+    ті глибини, для яких історії вистачає на повне вікно.
+    Повертає {"depths": [...], "n_forecasts": N, "series": {метод: [MAPE...]}}.
+    """
+    prices = _load(ticker)
+    n_origins = _origins(prices, n_origins)
+    first = len(prices) - n_origins
+    usable = [d for d in depths if d <= first and d >= MIN_TRAIN_DAYS]
+    if n_origins < 3 or not usable:
+        return {"depths": [], "n_forecasts": 0, "series": {}}
+
+    actual = prices[first:]
+    series = {name: [] for name in METHODS}
+    for depth in usable:
+        predictions = _one_step_predictions(prices, first, depth)
+        for name in METHODS:
+            series[name].append(round(mape(actual, predictions[name]), 3))
+    return {"depths": usable, "n_forecasts": int(n_origins), "series": series}
+
+
+def evaluate_cutoff_sensitivity(ticker: str, depth: int = TRAIN_DEPTH,
+                                n_origins: int = RESEARCH_ORIGINS) -> dict:
+    """
+    Залежність MAPE методу структурної ідентифікації від частоти зрізу ФНЧ
+    (кількості збережених гармонік ДПФ). Для порівняння повертаються MAPE
+    варіанта з автоматичним добором частоти й наївного прогнозу.
+    """
+    prices = _load(ticker)
+    n_origins = _origins(prices, n_origins)
+    if n_origins < 3:
+        return {"cutoffs": [], "mape": [], "auto_mape": None, "naive_mape": None}
+
+    first = len(prices) - n_origins
+    actual = prices[first:]
+    window_len = min(depth, first)
+    cutoffs = list(range(2, window_len // 2 + 2))
+    curve = []
+    for k_cut in cutoffs:
+        predicted = np.array([structural_forecast_fixed_cutoff(_window(prices, i, depth), 1, k_cut)[0]
+                              for i in range(first, len(prices))])
+        curve.append(round(mape(actual, predicted), 3))
+
+    by_name = {r["method"]: r["MAPE_%"] for r in evaluate_methods_on_ticker(ticker, n_origins, depth)}
+    return {"cutoffs": cutoffs, "mape": curve, "depth": depth, "n_forecasts": int(n_origins),
+            "auto_mape": by_name.get("Структурна ідентифікація з ФНЧ"),
+            "naive_mape": by_name.get(BASELINE_METHOD)}
 
 
 def best_method(results: list) -> str:
